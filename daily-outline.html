@@ -133,6 +133,24 @@
   }
   textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
 
+  .seglbl {
+    font-size: 11px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--accent);
+    margin: 10px 2px 0;
+  }
+  .seglbl + textarea { margin-top: 4px; min-height: 40px; }
+
+  .calcard { border-left: 4px solid var(--done); }
+  .calrow { display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14.5px; }
+  .calrow:first-of-type { border-top: none; }
+  .caltime { flex: 0 0 46px; color: var(--muted); font-size: 12.5px; padding-top: 2px; }
+  .calnote { color: var(--muted); font-size: 12.5px; margin-top: 2px; white-space: pre-wrap; }
+  .calempty { color: var(--muted); font-size: 13.5px; margin-top: 8px; }
+  .chip .calmark { display: block; font-size: 9px; color: var(--done); font-weight: 800; height: 11px; }
+  .chip.active .calmark { color: #fff; }
   .savednote { text-align: center; color: var(--muted); font-size: 12px; margin-top: 8px; }
   .footer-actions { display: flex; gap: 8px; margin-top: 14px; }
   .btn {
@@ -161,6 +179,7 @@
     <span class="prog" id="prog"></span>
   </div>
 
+  <div id="calcard"></div>
   <div id="cards"></div>
 
   <div class="footer-actions">
@@ -176,11 +195,11 @@
 <script>
 // [ORANGE EDIT] five-point template, merge-ready field keys mapping to future modules
 var POINTS = [
-  { key: "goal",    title: "The Ridiculous Goal", hint: "State it before anything works. Name the team estimate." },
-  { key: "life",    title: "The Life Context",     hint: "Drive, day job, chickens, timesheet. The parallel load." },
-  { key: "build",   title: "The Build Log",        hint: "Timestamped checkpoints. Show what broke." },
-  { key: "track",   title: "The Bespoke Track",    hint: "One original piece published today. What and where." },
-  { key: "insight", title: "The Insight",          hint: "Not what you made. The move that made it possible." }
+  { key: "goal",    title: "The Goal",      hint: "State the day's ambitious goal before you start. Name what it would normally take." },
+  { key: "life",    title: "The Context",   hint: "The ordinary life happening alongside it. The parallel load." },
+  { key: "build",   title: "The Log",       hint: "Update through the day. Coding, notes, planning, dead ends. It all counts.", segments: ["Morning", "Midday", "Afternoon", "Evening"] },
+  { key: "track",   title: "Make a Song & Name It", hint: "Close the day by making one piece of music. Give it a name." },
+  { key: "insight", title: "The Insight",   hint: "Not what you made. The move that made it possible." }
 ];
 
 var STORE_KEY = "dailyOutline.v1";
@@ -236,7 +255,8 @@ function buildStrip() {
     chip.innerHTML =
       '<span class="dow">' + DOW[d.getDay()] + '</span>' +
       '<span class="dnum">' + d.getDate() + '</span>' +
-      '<span class="pips">' + pips + '</span>';
+      '<span class="pips">' + pips + '</span>' +
+      '<span class="calmark">' + ((cal.byDate[key] || []).length ? (cal.byDate[key].length + " cal") : "") + '</span>';
     (function (k) { chip.onclick = function () { selected = k; render(); }; })(key);
     strip.appendChild(chip);
   }
@@ -272,17 +292,33 @@ function buildCards() {
     top.appendChild(toggle);
     card.appendChild(top);
 
-    var ta = document.createElement("textarea");
-    ta.value = entry.fields[p.key] || "";
-    ta.placeholder = "Write here...";
-    ta.oninput = function () {
-      entry.fields[p.key] = ta.value;
-      saveAll(data);
-      updateProg();
-      // refresh pips on the strip without losing focus
-      var chips = document.querySelectorAll(".chip.active .pips span");
-    };
-    card.appendChild(ta);
+    if (p.segments) {
+      // [ORANGE EDIT] multi-segment log: one labeled box per part of day
+      p.segments.forEach(function (segName) {
+        var fieldKey = p.key + "_" + segName.toLowerCase();
+        var lbl = document.createElement("div");
+        lbl.className = "seglbl";
+        lbl.textContent = segName;
+        card.appendChild(lbl);
+        var sta = document.createElement("textarea");
+        sta.value = entry.fields[fieldKey] || "";
+        sta.placeholder = "What happened...";
+        sta.oninput = function () {
+          entry.fields[fieldKey] = sta.value;
+          saveAll(data);
+        };
+        card.appendChild(sta);
+      });
+    } else {
+      var ta = document.createElement("textarea");
+      ta.value = entry.fields[p.key] || "";
+      ta.placeholder = "Write here...";
+      ta.oninput = function () {
+        entry.fields[p.key] = ta.value;
+        saveAll(data);
+      };
+      card.appendChild(ta);
+    }
     wrap.appendChild(card);
   });
 }
@@ -292,12 +328,47 @@ function updateProg() {
   buildStrip();
 }
 
+// [ORANGE EDIT] calendar feed: what got done, pulled from /api/cal
+var cal = { state: "loading", byDate: {} };
+function loadCal() {
+  fetch("/api/cal").then(function (r) { return r.json(); }).then(function (j) {
+    cal.byDate = {};
+    (j.events || []).forEach(function (e) {
+      (cal.byDate[e.date] = cal.byDate[e.date] || []).push(e);
+    });
+    cal.state = !j.connected ? "off" : (j.error ? "error" : "ok");
+    render();
+  }).catch(function () { cal.state = "error"; render(); });
+}
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+  });
+}
+function buildCal() {
+  var box = document.getElementById("calcard");
+  var evs = cal.byDate[selected] || [];
+  var html = '<div class="card calcard"><div class="cardtop"><div class="titles">' +
+    '<div class="ptitle">Done on the Calendar</div>' +
+    '<div class="phint">Pulled from your project calendar for this day.</div></div></div>';
+  if (cal.state === "loading") html += '<div class="calempty">Loading...</div>';
+  else if (cal.state === "off") html += '<div class="calempty">Calendar not connected yet.</div>';
+  else if (cal.state === "error") html += '<div class="calempty">Could not reach the calendar right now.</div>';
+  else if (!evs.length) html += '<div class="calempty">Nothing on the calendar this day.</div>';
+  else evs.forEach(function (e) {
+    html += '<div class="calrow"><div class="caltime">' + (e.time || "all day") + '</div><div>' +
+      esc(e.title) + (e.note ? '<div class="calnote">' + esc(e.note) + '</div>' : '') + '</div></div>';
+  });
+  box.innerHTML = html + '</div>';
+}
+
 function render() {
   var d = new Date(selected + "T00:00:00");
   var label = d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   if (selected === isoDay(today)) label = "Today \u00b7 " + label;
   document.getElementById("dateBig").textContent = label;
   buildStrip();
+  buildCal();
   buildCards();
   document.getElementById("prog").textContent = doneCount(selected) + " / 5 done";
 }
@@ -316,11 +387,24 @@ function buildText() {
   lines.push("DAILY OUTLINE - " + label);
   lines.push(doneCount(selected) + "/5 done");
   lines.push("");
+  var evs = cal.byDate[selected] || [];
+  if (evs.length) {
+    lines.push("DONE ON THE CALENDAR");
+    evs.forEach(function (e) { lines.push("  " + (e.time || "all day") + "  " + e.title); });
+    lines.push("");
+  }
   POINTS.forEach(function (p, idx) {
     var mark = entry.done[p.key] ? "[x]" : "[ ]";
     lines.push(mark + " " + (idx + 1) + ". " + p.title.toUpperCase());
-    var val = (entry.fields[p.key] || "").trim();
-    lines.push(val ? val : "(empty)");
+    if (p.segments) {
+      p.segments.forEach(function (segName) {
+        var val = (entry.fields[p.key + "_" + segName.toLowerCase()] || "").trim();
+        if (val) lines.push("  " + segName + ": " + val);
+      });
+    } else {
+      var val = (entry.fields[p.key] || "").trim();
+      lines.push(val ? val : "(empty)");
+    }
     lines.push("");
   });
   return lines.join("\n");
@@ -367,6 +451,7 @@ document.getElementById("clearBtn").onclick = function () {
 };
 
 render();
+loadCal();
 </script>
 </body>
 </html>
