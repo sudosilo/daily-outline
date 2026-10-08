@@ -152,6 +152,17 @@
   .chip .calmark { display: block; font-size: 9px; color: var(--done); font-weight: 800; height: 11px; }
   .chip.active .calmark { color: #fff; }
   .savednote { text-align: center; color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .acct {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 10px 12px; margin-bottom: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    font-size: 13.5px;
+  }
+  .acct input {
+    flex: 1 1 160px; min-width: 0; border: 1px solid var(--line); border-radius: 10px;
+    padding: 9px 10px; font-family: inherit; font-size: 14.5px; background: #fffefb; color: var(--ink);
+  }
+  .acct .who { flex: 1 1 auto; color: var(--muted); }
+  .acct .btn { flex: 0 0 auto; padding: 9px 12px; }
   .footer-actions { display: flex; gap: 8px; margin-top: 14px; }
   .btn {
     flex: 1 1 0;
@@ -167,10 +178,12 @@
   }
   .btn.danger { color: var(--accent); }
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 </head>
 <body>
   <h1>Daily Outline</h1>
-  <p class="sub">One ridiculous goal a day. Documented.</p>
+  <p class="sub">One ambitious goal a day. Documented.</p>
+  <div class="acct" id="acct"></div>
 
   <div class="strip" id="strip"></div>
 
@@ -286,6 +299,7 @@ function buildCards() {
     toggle.textContent = "\u2713";
     toggle.onclick = function () {
       entry.done[p.key] = !entry.done[p.key];
+      markDirty(selected);
       saveAll(data);
       render();
     };
@@ -305,6 +319,7 @@ function buildCards() {
         sta.placeholder = "What happened...";
         sta.oninput = function () {
           entry.fields[fieldKey] = sta.value;
+          markDirty(selected);
           saveAll(data);
         };
         card.appendChild(sta);
@@ -315,6 +330,7 @@ function buildCards() {
       ta.placeholder = "Write here...";
       ta.oninput = function () {
         entry.fields[p.key] = ta.value;
+        markDirty(selected);
         saveAll(data);
       };
       card.appendChild(ta);
@@ -331,12 +347,16 @@ function updateProg() {
 // [ORANGE EDIT] calendar feed: what got done, pulled from /api/cal
 var cal = { state: "loading", byDate: {} };
 function loadCal() {
-  fetch("/api/cal").then(function (r) { return r.json(); }).then(function (j) {
+  if (!cloudUser) { cal.state = "signin"; cal.byDate = {}; render(); return; }
+  sb.auth.getSession().then(function (res) {
+    var tok = res.data && res.data.session ? res.data.session.access_token : "";
+    return fetch("/api/cal", { headers: { Authorization: "Bearer " + tok } });
+  }).then(function (r) { return r.json(); }).then(function (j) {
     cal.byDate = {};
     (j.events || []).forEach(function (e) {
       (cal.byDate[e.date] = cal.byDate[e.date] || []).push(e);
     });
-    cal.state = !j.connected ? "off" : (j.error ? "error" : "ok");
+    cal.state = j.denied ? "denied" : (!j.connected ? "off" : (j.error ? "error" : "ok"));
     render();
   }).catch(function () { cal.state = "error"; render(); });
 }
@@ -352,6 +372,8 @@ function buildCal() {
     '<div class="ptitle">Done on the Calendar</div>' +
     '<div class="phint">Pulled from your project calendar for this day.</div></div></div>';
   if (cal.state === "loading") html += '<div class="calempty">Loading...</div>';
+  else if (cal.state === "signin") html += '<div class="calempty">Sign in above to see your calendar.</div>';
+  else if (cal.state === "denied") html += '<div class="calempty">This account is not allowed to read the calendar.</div>';
   else if (cal.state === "off") html += '<div class="calempty">Calendar not connected yet.</div>';
   else if (cal.state === "error") html += '<div class="calempty">Could not reach the calendar right now.</div>';
   else if (!evs.length) html += '<div class="calempty">Nothing on the calendar this day.</div>';
@@ -444,14 +466,138 @@ document.getElementById("dlBtn").onclick = function () {
 
 document.getElementById("clearBtn").onclick = function () {
   if (confirm("Clear all entries for this day?")) {
-    delete data[selected];
+    data[selected] = { fields: {}, done: {} };
+    markDirty(selected);
     saveAll(data);
     render();
   }
 };
 
+
+// [ORANGE EDIT] cloud sync: same sign-in project as the other apps, one row per day
+var SUPABASE_URL = "https://zasyjjoypkpvyqdueums.supabase.co";
+var SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inphc3lqam95cGtwdnlxZHVldW1zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyMjk1NjQsImV4cCI6MjEwNjgwNTU2NH0.PZrUvG4qsTpMQeihXbbzaFYUAAJ9YV7FtxLTkcQGFVI";
+var DIRTY_KEY = "dailyOutline.dirty";
+var sb = null;
+var cloudUser = null;
+var syncMsg = "";
+var pushTimer = null;
+
+function getDirty() {
+  try { return JSON.parse(localStorage.getItem(DIRTY_KEY)) || {}; } catch (e) { return {}; }
+}
+function setDirty(d) {
+  try { localStorage.setItem(DIRTY_KEY, JSON.stringify(d)); } catch (e) {}
+}
+function markDirty(day) {
+  var e = dayEntry(data, day);
+  e.updatedAt = Date.now();
+  var d = getDirty(); d[day] = true; setDirty(d);
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(cloudPush, 1500);
+}
+
+function cloudPush() {
+  if (!sb || !cloudUser) return Promise.resolve();
+  var d = getDirty();
+  var rows = Object.keys(d).map(function (day) {
+    var e = dayEntry(data, day);
+    return {
+      user_id: cloudUser.id, day: day,
+      fields: e.fields, done: e.done,
+      updated_at: new Date(e.updatedAt || Date.now()).toISOString()
+    };
+  });
+  if (!rows.length) return Promise.resolve();
+  return sb.from("outline_days").upsert(rows, { onConflict: "user_id,day" }).then(function (res) {
+    if (res.error) { syncMsg = "Sync paused: " + res.error.message; }
+    else {
+      var now = getDirty();
+      rows.forEach(function (r) { delete now[r.day]; });
+      setDirty(now);
+      syncMsg = "Synced";
+    }
+    renderAcct();
+  });
+}
+
+function cloudPull() {
+  if (!sb || !cloudUser) return Promise.resolve();
+  return sb.from("outline_days").select("*").then(function (res) {
+    if (res.error) { syncMsg = "Sync paused: " + res.error.message; renderAcct(); return; }
+    var dirty = getDirty();
+    (res.data || []).forEach(function (r) {
+      var remoteMs = Date.parse(r.updated_at) || 0;
+      var local = data[r.day];
+      if (dirty[r.day] && local && (local.updatedAt || 0) >= remoteMs) return;
+      if (!local || (local.updatedAt || 0) < remoteMs) {
+        data[r.day] = { fields: r.fields || {}, done: r.done || {}, updatedAt: remoteMs };
+      }
+    });
+    saveAll(data);
+    syncMsg = "Synced";
+    render();
+  });
+}
+
+function renderAcct() {
+  var box = document.getElementById("acct");
+  if (!sb) { box.innerHTML = '<span class="who">Cloud sync unavailable. Saving on this device.</span>'; return; }
+  if (!cloudUser) {
+    box.innerHTML = '<input id="authEmail" type="email" placeholder="Email for sign-in link">' +
+      '<button class="btn" id="sendLink">Send link</button>' +
+      (syncMsg ? '<span class="who" style="flex-basis:100%">' + esc(syncMsg) + '</span>' : '');
+    document.getElementById("sendLink").onclick = function () {
+      var email = (document.getElementById("authEmail").value || "").trim();
+      if (!email) return;
+      var btn = this; btn.disabled = true; btn.textContent = "Sending";
+      sb.auth.signInWithOtp({ email: email, options: { emailRedirectTo: window.location.origin } }).then(function (res) {
+        syncMsg = res.error ? ("Link failed: " + res.error.message) : "Check your email for the sign-in link.";
+        renderAcct();
+      });
+    };
+    return;
+  }
+  box.innerHTML = '<span class="who">Signed in. ' + esc(syncMsg) + '</span>' +
+    '<button class="btn" id="signOut">Sign out</button>';
+  document.getElementById("signOut").onclick = function () {
+    sb.auth.signOut().then(function () { cloudUser = null; syncMsg = ""; renderAcct(); loadCal(); });
+  };
+}
+
+function initCloud() {
+  // first run of this version: queue every existing day for upload
+  try {
+    if (!localStorage.getItem("dailyOutline.migrated")) {
+      var d = getDirty();
+      Object.keys(data).forEach(function (day) {
+        if (!data[day].updatedAt) data[day].updatedAt = Date.now();
+        d[day] = true;
+      });
+      setDirty(d); saveAll(data);
+      localStorage.setItem("dailyOutline.migrated", "1");
+    }
+  } catch (e) {}
+  if (!window.supabase) { renderAcct(); loadCal(); return; }
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+  });
+  sb.auth.onAuthStateChange(function (event, session) {
+    var wasOut = !cloudUser;
+    cloudUser = session ? session.user : null;
+    renderAcct();
+    if (cloudUser && wasOut) { cloudPull().then(cloudPush); loadCal(); }
+  });
+  sb.auth.getSession().then(function (res) {
+    cloudUser = res.data && res.data.session ? res.data.session.user : null;
+    renderAcct();
+    loadCal();
+    if (cloudUser) cloudPull().then(cloudPush);
+  });
+}
+
 render();
-loadCal();
+initCloud();
 </script>
 </body>
 </html>

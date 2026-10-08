@@ -1,6 +1,22 @@
 // Vercel serverless function: fetches the private calendar feed and returns
 // recent events as JSON grouped by local date. Stores nothing.
 // The feed address lives only in the Vercel env var CAL_ICS_URL.
+// Only answers for a signed-in user whose email matches ALLOWED_EMAIL.
+
+const SUPABASE_URL = "https://zasyjjoypkpvyqdueums.supabase.co";
+const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inphc3lqam95cGtwdnlxZHVldW1zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyMjk1NjQsImV4cCI6MjEwNjgwNTU2NH0.PZrUvG4qsTpMQeihXbbzaFYUAAJ9YV7FtxLTkcQGFVI";
+
+async function signedInEmail(req) {
+  const h = req.headers.authorization || "";
+  const tok = h.startsWith("Bearer ") ? h.slice(7) : "";
+  if (!tok) return "";
+  const r = await fetch(SUPABASE_URL + "/auth/v1/user", {
+    headers: { apikey: SUPABASE_ANON, Authorization: "Bearer " + tok }
+  });
+  if (!r.ok) return "";
+  const u = await r.json();
+  return (u && u.email ? u.email : "").toLowerCase();
+}
 
 const TZ_OFFSET_HOURS = -7; // local time, no daylight saving
 
@@ -67,6 +83,14 @@ function parseIcs(text) {
 }
 
 module.exports = async function handler(req, res) {
+  res.setHeader("Cache-Control", "private, no-store");
+  const allowed = (process.env.ALLOWED_EMAIL || "").toLowerCase().trim();
+  let email = "";
+  try { email = await signedInEmail(req); } catch (e) { email = ""; }
+  if (!allowed || !email || email !== allowed) {
+    res.status(401).json({ denied: true, events: [] });
+    return;
+  }
   const url = process.env.CAL_ICS_URL;
   if (!url) {
     res.status(200).json({ connected: false, events: [] });
@@ -82,7 +106,6 @@ module.exports = async function handler(req, res) {
     const events = parseIcs(text)
       .filter(function (e) { return e.date >= from && e.date <= to; })
       .sort(function (a, b) { return (a.date + a.time).localeCompare(b.date + b.time); });
-    res.setHeader("Cache-Control", "s-maxage=300, stale-while-revalidate=600");
     res.status(200).json({ connected: true, events: events });
   } catch (err) {
     res.status(200).json({ connected: true, error: String(err.message || err), events: [] });
